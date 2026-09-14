@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Emotion palette (plan section 13.1). Adding/removing/renaming a name
@@ -127,6 +127,12 @@ INITIATIVE_COUNTER_STUB = 0
 # threshold become delivery_unknown at startup (plan section 12).
 INITIATIVE_THREAD_WINDOW_SECONDS = 48 * 3600
 PENDING_UNKNOWN_THRESHOLD_SECONDS = 60
+
+# Together sessions (milestone 1.2.0). Ended sessions age out via an
+# application-level ``expires_ts`` sweep — the store never uses Redis EXPIRE.
+TOGETHER_ENDED_TTL_SECONDS = 14 * 24 * 3600
+TOGETHER_POLL_INTERVAL_SECONDS = 30
+TOGETHER_TITLE_MAX = 180
 
 # ---------------------------------------------------------------------------
 # Redis keys (plan section 28). Milestones 0.1.0-0.2.0 may create exactly one
@@ -263,6 +269,11 @@ def external_profile_key(owner_user_id: str, platform: str, external_id: str) ->
     return f"core:external_profile:{owner_user_id}:{platform}:{external_id}"
 
 
+def together_key(owner_user_id: str) -> str:
+    """Together watch-session record (milestone 1.2.0)."""
+    return f"core:together:{owner_user_id}"
+
+
 def wipe_key_patterns(owner_user_id: str) -> list[str]:
     """Every documented key family for one owner (plan section 28).
 
@@ -295,6 +306,7 @@ def wipe_key_patterns(owner_user_id: str) -> list[str]:
         f"core:daily:idempotency:{owner}",
         f"core:user_schedule:{owner}",
         f"core:user_schedule:day:{owner}:*",
+        f"core:together:{owner}",
     ]
 
 

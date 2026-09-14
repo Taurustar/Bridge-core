@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.1.0</strong> — Self-hosted backend for a persistent character companion.<br>
+  <strong>Version 1.2.0</strong> — Self-hosted backend for a persistent character companion.<br>
   <em>Lightweight. General-purpose. Privacy-first.</em>
 </p>
 
@@ -98,6 +98,7 @@ Legend: ✅ full · 🟡 partial / simplified · ❌ absent · 🚫 absent by de
 | Character schedule | ✅ dynamic | ✅ real-time, DST-safe |
 | Character life events | ✅ rich library | ✅ owner-authored templates |
 | Owner schedule & world-time awareness | ✅ | 🟡 |
+| Watch-together ("couch") sessions | ✅ | ✅ one active session per owner; server-owned wall-clock, origin-excluded `together_sync` fanout, prompt-aware (flag-gated, YouTube) |
 | Joint free-time + appointments | ✅ | ❌ |
 | Rhythm (owner availability patterns) | ✅ | ✅ metadata-only |
 
@@ -310,7 +311,7 @@ profile floors) lives in `schedule/needs.json` — the bundled values are
 engine-safe neutrals, not character calibration; tune them for your
 deployment.
 
-## Repository layout (milestone 1.1.0)
+## Repository layout (milestone 1.2.0)
 
 ```text
 bridge_core.py            entrypoint
@@ -357,6 +358,9 @@ core/
   context_feed.py         awareness block + bounded context feed (PAST/PENDING,
                           memory notes, chapter notes)
   user_schedule.py        contextual owner schedule (informational)
+  together.py             together sessions: shared watch-session record,
+                          wall-clock position, URL jail, oEmbed title,
+                          gate enforcement (core:together:{owner})
   sessions.py             work session/project registry and resolution
   mcp.py                  MCP registry + execution proxy (strict correlation)
   device.py               device daemon: levels, fences, routing, audit ring
@@ -367,6 +371,7 @@ core/
   routes/schedule.py      GET /schedule, GET /awareness, POST /admin/reload-schedule
   routes/life.py          GET /life/today, GET /life/recent, POST /life/generate
   routes/user_schedule.py GET/PATCH /user-schedule (mistake-guard token)
+  routes/together.py      GET /together (read-only session snapshot)
   routes/sessions.py      GET /work, session list/get/archive, run diagnostics
   routes/history.py       GET /history, GET /history/midterm, POST /history/close
   routes/memories.py      GET/POST/PATCH/DELETE /memories, POST /memories/cleanup
@@ -403,7 +408,9 @@ Milestone 0.6.0 scope: three-tier memory and private daily tools — mid-term ch
 
 Milestone 0.7.0 scope: heartbeat-driven initiative and the dormant external-user profile foundation — the initiative engine (`INITIATIVE_ENABLED`, default OFF): valid heartbeats count once per owner-global 60-second bucket no matter how many devices send, daily counters reset on the owner's civil day (`OWNER_TIMEZONE`), a `SHA-256` cadence roll over a private deployment seed (`INITIATIVE_SEED_FILE`, created once at `./data/initiative_seed`, never logged) decides eligibility so the engine never fires mechanically every Nth beat, and daily max / min gap / active turn / character schedule / critical needs / soft block (plus optional contextual owner-schedule sleep/busy via `INITIATIVE_RESPECT_OWNER_SCHEDULE`) all hard-suppress before generation. A candidate generates one short proactive message (deterministic reason: pending life mention, bond need, low fun, or a recent open thread; the model may answer `SILENCE`, which delivers nothing and counts nothing) and delivers through the standard pending/delivery protocol under the owner history lock: the `done` frame and `chat_sync` carry additive `initiative`/`initiative_action`/`initiated_by` origin metadata, counters advance and a connection bid registers only after source delivery plus delivered-history persistence, and `heartbeat_ack.initiative_counter` now reports the live heartbeat count (still `0` with the engine off). Webhook completion: startup reconciliation turns stale `pending` assistant rows into `delivery_unknown`, and a WS `message_ack` moves a matching row to `delivered` (idempotent). Dormant gateway profiles (plan section 19): `core:external_profile:{owner}:{platform}:{external_id}` documents with admin CRUD at `GET/POST/PATCH/DELETE /profiles/external[/...]` under the `UPDATE_EXTERNAL_PROFILE` / `DELETE_EXTERNAL_PROFILE` mistake guards — `EXTERNAL_USER_PROFILE_STORE_ENABLED=false` answers `409 feature_disabled` and creates no keys, and with the store on but behavior off (default) nothing in the app or any LLM path ever reads the records.
 
-Milestone 1.1.0 scope (current): optional outbound Discord adapter (`discord_adapter/`, extra `bridge-core-engine[discord]`). Owner DMs join the companion thread; stranger DMs and allowlisted mention/reply channels use separate history keys. Voice-message STT/TTS and optional vision. No Discord knowledge in `core/`. Flags off: adapter does not start.
+Milestone 1.2.0 scope (current): together sessions — one active shared watch-session per owner (`TOGETHER_ENABLED`, default OFF). The client plays a YouTube video locally; the server keeps one authoritative session record plus a wall-clock position at `core:together:{owner}` (derived position, never scaled; ended records self-sweep after 14 days without Redis EXPIRE). WS `together` actions (`start`/`pause`/`resume`/`seek`/`end`) mutate under a per-owner together lock — never LLM turns — and fan out `together_sync` to the owner's other devices (origin excluded). Companion `done` frames carry an additive `together` snapshot while playing/paused, and a `[TOGETHER — NOW]` block (coarse "about N minutes in", the no-machinery law) joins the companion system prompt. The URL jail is deterministic (HTTPS-only YouTube shapes canonicalized; `direct` provider opt-in; private/loopback refused via the web-tools resolver); the oEmbed title fetch is best-effort through the same SSRF discipline. Hard gates — needs shutdown (`akane_shutdown`), effective availability `unavailable` (`companion_unavailable`), owner soft block (`owner_soft_block`) — refuse starts and end active sessions on every action and on a 30s poll task; refusals are stable non-terminal errors (`together_invalid` / `together_unavailable`, reason in `details.reason`). Diagnostics: `GET /together` (read-only snapshot) and `/status.together`. Flag-off is fully inert: no keys, no capability, `unknown_frame_type`, 403.
+
+Milestone 1.1.0 scope: optional outbound Discord adapter (`discord_adapter/`, extra `bridge-core-engine[discord]`). Owner DMs join the companion thread; stranger DMs and allowlisted mention/reply channels use separate history keys. Voice-message STT/TTS and optional vision. No Discord knowledge in `core/`. Flags off: adapter does not start.
 
 Milestone 1.0.0 scope (release hardening): operations and release hardening — a deployable systemd unit (`deploy/bridge-core-engine.service`: dedicated user, `EnvironmentFile=`, restart-on-failure, SIGTERM, journald, Redis/tailscaled ordering), the end-to-end Tailscale deployment guide (`docs/DEPLOYMENT.md`: network model, bind decision, firewall, tested ACL examples, health checks, upgrades), the full environment reference (`docs/ENVIRONMENT.md`; release tests enforce every config field is documented), the day-2 runbook (`docs/OPERATIONS.md`), the config validation script (`scripts/validate_config.py`, exit-coded, never prints secrets) and WS smoke script (`scripts/ws_smoke.py`, /health + connected + heartbeat_ack + error paths + foreign-user rejection), the resource cleanup and deadline audit (`docs/RELEASE_AUDIT.md`; found and fixed Chroma blocking ops moving from the default thread pool to a dedicated single-thread executor per plan 6.1), the excluded-forever audit (no gateway/media/intimacy/appraisal/reflection/SER/loop/auth code — test-enforced), and the completed regression suite (release tests pin version sources, documentation completeness, wipe coverage of every documented Redis key, and a fully inert flags-off boot).
 
@@ -411,7 +418,8 @@ Speech flags (`TTS_ENABLED`, `STT_ENABLED`) and the 0.3.0/0.4.0 flags
 (`NEEDS_ENABLED`, `BIDS_ENABLED`, `RHYTHM_ENABLED`, `STATE_EXPRESSION_ENABLED`,
 `OWNER_PROFILE_ENABLED` and sub-flags, `SCHEDULE_ENABLED`, `LIFE_ENABLED`,
 `USER_SCHEDULE_ENABLED`, `MEMORY_EXTRACTION_ENABLED`,
-`MEMORY_CLEANUP_ENABLED`, `DAILY_TOOLS_ENABLED`, `DAILY_WEB_ENABLED`) default
+`MEMORY_CLEANUP_ENABLED`, `DAILY_TOOLS_ENABLED`, `DAILY_WEB_ENABLED`,
+`TOGETHER_ENABLED`) default
 OFF; when off, none of their
 stores, prompt blocks, background tasks, or LLM calls run. See
 `core.env.full.example` for the intended single-owner enabled profile.
