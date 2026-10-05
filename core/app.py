@@ -270,6 +270,14 @@ def create_app(
             "user_schedule": {
                 "enabled": bridge.user_schedule.available,
             },
+            "together": {
+                "enabled": cfg.TOGETHER_ENABLED,
+                "providers": [
+                    part.strip().lower()
+                    for part in cfg.TOGETHER_PROVIDERS.split(",")
+                    if part.strip()
+                ],
+            },
             "work": {
                 "enabled": bool(
                     bridge.config.WORK_ENABLED and bridge.config.SESSIONS_ENABLED
@@ -297,6 +305,7 @@ def create_app(
     from .routes.schedule import register_schedule_routes
     from .routes.sessions import register_session_routes
     from .routes.state import register_state_routes
+    from .routes.together import register_together_routes
     from .routes.user_schedule import register_user_schedule_routes
 
     register_profile_routes(app, bridge)
@@ -304,6 +313,7 @@ def create_app(
     register_schedule_routes(app, bridge)
     register_life_routes(app, bridge)
     register_user_schedule_routes(app, bridge)
+    register_together_routes(app, bridge)
     register_session_routes(app, bridge)
     register_history_routes(app, bridge)
     register_memory_routes(app, bridge)

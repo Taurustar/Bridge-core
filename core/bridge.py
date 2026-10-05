@@ -159,6 +159,7 @@ from .text_utils import (
     parse_pause_status,
     strip_pause_tags,
 )
+from .together import TogetherEngine, render_prompt_block
 from .user_schedule import UserSchedule
 from .web_tools import WebTools
 from .work_tools import WorkToolRegistry
@@ -280,6 +281,14 @@ class Bridge:
         self.device = DeviceManager(config, cache, self.connections)
         self.initiative = InitiativeEngine(config, cache)
         self.external_profiles = ExternalProfileStore(config, cache)
+        # Together sessions (milestone 1.2.0): the gate probe is bridge-owned
+        # because it folds schedule, needs, and the owner profile together.
+        self.together = TogetherEngine(
+            config,
+            cache,
+            self.connections,
+            gate_probe=self._together_gate_reason,
+        )
         self.schedule: Schedule | None = None
         self.life: LifeEngine | None = None
         self.emotions_manifest: dict = {}
@@ -292,6 +301,8 @@ class Bridge:
         self._last_memory_cleanup = 0.0
         self._life_task: asyncio.Task | None = None
         self._life_stop: asyncio.Event | None = None
+        self._together_task: asyncio.Task | None = None
+        self._together_stop: asyncio.Event | None = None
         # In-process index of pending work pauses (run_id -> connection),
         # so disconnect can convert connection-only pauses to interrupted
         # while the durable checkpoint stays recoverable (plan 25.6).
@@ -342,6 +353,14 @@ class Bridge:
                 "LIFE_ENABLED requires SCHEDULE_ENABLED (life generates at "
                 "block entry); life stays inert"
             )
+        # Together sessions (milestone 1.2.0): the dedicated poll ends
+        # sessions whose hard gate flipped while nobody sent a frame, and
+        # sweeps expired ended records. Only runs when the flag is on.
+        if self.config.TOGETHER_ENABLED:
+            self._together_stop = asyncio.Event()
+            self._together_task = asyncio.create_task(
+                self.together.poll_loop(self.config.OWNER_USER_ID, self._together_stop)
+            )
         # Plan 12 crash recovery: assistant rows left pending beyond a short
         # threshold become delivery_unknown, never silently delivered or
         # undelivered. A matching message_ack moves them back to delivered.
@@ -384,6 +403,8 @@ class Bridge:
                 caps.append("mcp")
             if self.config.DEVICE_ENABLED:
                 caps.append("device")
+        if self.config.TOGETHER_ENABLED:
+            caps.append("together")
         return caps
 
     def feature_summary(self) -> dict[str, bool]:
@@ -404,6 +425,7 @@ class Bridge:
             "external_profile_store": self.external_profiles.available,
             "device": cfg.DEVICE_ENABLED,
             "user_schedule": cfg.USER_SCHEDULE_ENABLED,
+            "together": cfg.TOGETHER_ENABLED,
         }
 
     # -- identity files --------------------------------------------------------
@@ -542,6 +564,11 @@ class Bridge:
                 await conn.send_json(
                     error_frame(error_code, "Invalid device_state frame.")
                 )
+        elif frame_type == "together" and self.config.TOGETHER_ENABLED:
+            # Together sessions (milestone 1.2.0): not an LLM turn — zero
+            # model calls, no history write, no turn lock. Flag-off falls
+            # through to unknown_frame_type below.
+            await self.together.handle(conn, frame)
         else:
             await conn.send_json(
                 error_frame("unknown_frame_type", f"Unknown frame type: {frame_type!r}")
@@ -1256,6 +1283,49 @@ class Bridge:
                 log.debug("needs peek for availability failed", exc_info=True)
         return availability
 
+    async def _together_gate_reason(self, owner: str) -> str:
+        """First active together hard-gate reason, or "" (milestone 1.2.0).
+
+        Precedence: needs shutdown (``akane_shutdown``), then effective
+        availability ``unavailable`` (``companion_unavailable``), then the
+        owner soft block (``owner_soft_block``). Advisory like the
+        availability gate: probe failures fail open and never break a turn.
+        """
+        if self.needs.available:
+            try:
+                snapshot = await self.needs.peek(owner)
+                if snapshot.get("shutdown"):
+                    return "akane_shutdown"
+            except Exception:  # noqa: BLE001
+                log.debug("needs peek for together gate failed", exc_info=True)
+        if await self._effective_availability(owner) == "unavailable":
+            return "companion_unavailable"
+        if self.owner_profile.available and self.config.OWNER_SOFT_BLOCK_ENABLED:
+            try:
+                status = await self.owner_profile.soft_block_status(owner)
+                if status.get("blocked"):
+                    return "owner_soft_block"
+            except Exception:  # noqa: BLE001
+                log.debug("soft block probe for together gate failed", exc_info=True)
+        return ""
+
+    async def _together_done_snapshot(self) -> dict | None:
+        """Active together snapshot for companion done frames (1.2.0).
+
+        Additive metadata: snapshot failures never fail a turn, and only
+        playing/paused sessions ride the done frame.
+        """
+        if not self.config.TOGETHER_ENABLED:
+            return None
+        try:
+            snapshot = await self.together.snapshot(self.config.OWNER_USER_ID)
+        except Exception:  # noqa: BLE001
+            log.debug("together snapshot for done frame failed", exc_info=True)
+            return None
+        if snapshot and snapshot.get("state") in ("playing", "paused"):
+            return snapshot
+        return None
+
     async def _defer_turn(
         self,
         owner: str,
@@ -1372,6 +1442,16 @@ class Bridge:
             context_feed_text, pending_life_ids = await self._build_context_feed(
                 owner, current_text=current_text, direct=True
             )
+        # Together sessions (milestone 1.2.0): the [TOGETHER — NOW] block
+        # renders only while a session is playing or paused.
+        together_block = ""
+        if self.config.TOGETHER_ENABLED:
+            try:
+                together_block = render_prompt_block(
+                    await self.together.snapshot(owner)
+                )
+            except Exception:  # noqa: BLE001 - advisory block never fails a turn
+                log.debug("together prompt block failed", exc_info=True)
         return {
             "state_block": state_block,
             "owner_block": owner_block,
@@ -1380,6 +1460,7 @@ class Bridge:
             "chapter_block": chapter_block,
             "pending_life_ids": pending_life_ids,
             "prompt_profile": prompt_profile,
+            "together_block": together_block,
         }
 
     async def _build_awareness_block(
@@ -2756,6 +2837,7 @@ class Bridge:
                 owner_block=blocks["owner_block"],
                 awareness_block=blocks["awareness_block"],
                 context_feed=blocks["context_feed"] or blocks["chapter_block"],
+                extra_block=blocks["together_block"],
                 soft_busy_note=soft_busy_note,
             )
             plain_messages = messages
@@ -2857,6 +2939,13 @@ class Bridge:
                     "completion": result.usage.get("completion_tokens", 0),
                     "total": result.usage.get("total_tokens", 0),
                 }
+
+            # Together sessions (milestone 1.2.0): the active snapshot rides
+            # companion done frames only; absent when no session is
+            # playing/paused, and never on work/catch-up/external done frames.
+            together_snapshot = await self._together_done_snapshot()
+            if together_snapshot is not None:
+                done["together"] = together_snapshot
 
             if source_conn is not None:
                 delivered = await source_conn.send_json(done)
@@ -3330,6 +3419,15 @@ class Bridge:
             except asyncio.CancelledError:
                 pass
             self._life_task = None
+        if self._together_task is not None:
+            if self._together_stop is not None:
+                self._together_stop.set()
+            self._together_task.cancel()
+            try:
+                await self._together_task
+            except asyncio.CancelledError:
+                pass
+            self._together_task = None
         await self.web.aclose()
         for task in list(self.background_tasks):
             task.cancel()

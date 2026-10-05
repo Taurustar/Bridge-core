@@ -223,6 +223,17 @@ time one projection may consume.
 | `USER_SCHEDULE_ENABLED` | `false` | Owner expectation store (`GET/PATCH /user-schedule`). |
 | `SCHEDULE_SOFT_BUSY_POLICY` | `normal` | (listed above; shared with the character schedule). |
 
+## Together sessions (milestone 1.2.0)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TOGETHER_ENABLED` | `false` | Master switch for shared watch-sessions. OFF is fully inert: no keys, no capability, `together` frames answer `unknown_frame_type`, `GET /together` answers 403. |
+| `TOGETHER_PROVIDERS` | `youtube` | Comma-separated media providers: `youtube` plus optional `direct` (direct HTTPS media URL pass-through beyond the host jail). |
+
+Ended sessions age out via an application-level `expires_ts` sweep (14 days);
+the store never uses Redis `EXPIRE`. The poll task (30s, startup-only) ends
+sessions whose hard gate flipped while idle.
+
 ## Identity and client manifests
 
 | Variable | Default | Meaning |

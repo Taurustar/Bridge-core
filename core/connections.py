@@ -79,6 +79,7 @@ class ConnectionManager:
         self._catchup_locks: dict[str, asyncio.Lock] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._initiative_locks: dict[str, asyncio.Lock] = {}
+        self._together_locks: dict[str, asyncio.Lock] = {}
         self._pending: dict[str, PendingRequest] = {}
 
     def connect(
@@ -177,6 +178,20 @@ class ConnectionManager:
         if lock is None:
             lock = asyncio.Lock()
             self._initiative_locks[user_id] = lock
+        return lock
+
+    def together_lock(self, user_id: str) -> asyncio.Lock:
+        """Per-owner together-session lock (milestone 1.2.0).
+
+        Serializes session mutations and gate enforcement across the owner's
+        devices so two simultaneous actions cannot interleave a read-modify-
+        write of the session record. Separate from the turn lock: together
+        actions are never LLM turns.
+        """
+        lock = self._together_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._together_locks[user_id] = lock
         return lock
 
     async def fan_out(

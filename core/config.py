@@ -308,6 +308,10 @@ class Config:
     USER_SCHEDULE_ENABLED: bool = False
     SCHEDULE_SOFT_BUSY_POLICY: str = "normal"
 
+    # Together sessions
+    TOGETHER_ENABLED: bool = False
+    TOGETHER_PROVIDERS: str = "youtube"
+
     # Input and context budgets
     MAX_AUDIO_BYTES: int = 15728640
     ALLOWED_AUDIO_CONTENT_TYPES: str = "audio/webm,audio/ogg,audio/mpeg,audio/wav"

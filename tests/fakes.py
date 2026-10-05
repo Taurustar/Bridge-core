@@ -451,7 +451,9 @@ class FakeNeeds:
 
     Surfaces only what ``core.bridge`` consumes: availability, soft-block
     status/line, bid satisfaction, turn effects, boundary recording, and the
-    per-turn ``evaluate`` used to build the state block.
+    per-turn ``evaluate`` used to build the state block. ``peek`` is the
+    read-only projection used by availability/gate checks; ``shutdown``
+    flips the projected shutdown flag.
     """
 
     def __init__(self, config: Config, cache: RedisCache, available: bool = False) -> None:
@@ -461,6 +463,7 @@ class FakeNeeds:
         self.spec: dict = {}
         self.zones: dict = {}
         self.evaluate_calls = 0
+        self.shutdown = False
 
     @property
     def available(self) -> bool:
@@ -469,12 +472,21 @@ class FakeNeeds:
     def load_spec(self) -> None:
         self.spec = {"version": 1}
 
+    async def peek(self, owner: str, activity: str = "default") -> dict:
+        return {
+            "values": {},
+            "zones": dict(self.zones),
+            "shutdown": self.shutdown,
+            "skipped_gap_count": 0,
+            "last_eval_ts": 0.0,
+        }
+
     async def evaluate(self, owner: str, activity: str = "default") -> dict:
         self.evaluate_calls += 1
         return {
             "values": {},
             "zones": dict(self.zones),
-            "shutdown": False,
+            "shutdown": self.shutdown,
             "skipped_gap_count": 0,
             "last_eval_ts": 0.0,
         }

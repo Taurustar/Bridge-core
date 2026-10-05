@@ -251,106 +251,131 @@ class WebTools:
             timeout=self.config.DAILY_WEB_TIMEOUT,
             extensions={"sni_hostname": target.hostname},
         )
-        return await self._send_capped(request)
+        return await _send_capped(
+            self._client, request, self.config.DAILY_WEB_MAX_BYTES
+        )
 
     async def _fetch(
         self, target: _ValidatedTarget, hops: int = 0
     ) -> tuple[httpx.Response, bytes]:
         """GET with per-hop revalidation and bounded manual redirects."""
-        if hops > _MAX_REDIRECTS:
-            raise WebToolError("too_many_redirects")
-        # See _request: each hostname gets a fresh TLS/SNI handshake.
-        request = self._client.build_request(
-            "GET",
-            target.connect_url,
-            headers={
-                "User-Agent": _USER_AGENT,
-                "Host": target.host_header,
-                "Accept-Encoding": "gzip, deflate",
-                "Connection": "close",
-            },
+        return await _fetch(
+            self._client,
+            target,
+            max_bytes=self.config.DAILY_WEB_MAX_BYTES,
             timeout=self.config.DAILY_WEB_TIMEOUT,
-            extensions={"sni_hostname": target.hostname},
+            hops=hops,
         )
-        response, body = await self._send_capped(request)
-        if response.status_code in (301, 302, 303, 307, 308):
-            location = response.headers.get("location", "")
-            if not location:
-                raise WebToolError("empty_redirect")
-            redirect_target = _resolve_redirect(target.public_url, location)
-            return await self._fetch(
-                await _resolve_public_target_async(redirect_target), hops + 1
-            )
-        if response.status_code >= 400:
-            raise WebToolError(f"http_{response.status_code}")
-        return response, body
 
-    async def _send_capped(
-        self, request: httpx.Request
-    ) -> tuple[httpx.Response, bytes]:
-        """Stream with independent wire and decompressed body byte caps."""
-        response = await self._client.send(request, stream=True)
-        chunks: list[bytes] = []
-        wire_total = 0
-        decoded_total = 0
-        encoding = response.headers.get("content-encoding", "").strip().lower()
-        if encoding in ("", "identity"):
-            decoder = None
-        elif encoding in ("gzip", "x-gzip"):
-            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        elif encoding == "deflate":
-            decoder = zlib.decompressobj()
-        else:
-            await response.aclose()
-            raise WebToolError("unsupported_content_encoding")
 
-        def append_decoded(chunk: bytes) -> None:
-            nonlocal decoded_total
-            decoded_total += len(chunk)
-            if decoded_total > self.config.DAILY_WEB_MAX_BYTES:
+async def _fetch(
+    client: httpx.AsyncClient,
+    target: _ValidatedTarget,
+    *,
+    max_bytes: int,
+    timeout: float,
+    hops: int = 0,
+) -> tuple[httpx.Response, bytes]:
+    """GET with per-hop revalidation and bounded manual redirects."""
+    if hops > _MAX_REDIRECTS:
+        raise WebToolError("too_many_redirects")
+    # See WebTools._request: each hostname gets a fresh TLS/SNI handshake.
+    request = client.build_request(
+        "GET",
+        target.connect_url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Host": target.host_header,
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "close",
+        },
+        timeout=timeout,
+        extensions={"sni_hostname": target.hostname},
+    )
+    response, body = await _send_capped(client, request, max_bytes)
+    if response.status_code in (301, 302, 303, 307, 308):
+        location = response.headers.get("location", "")
+        if not location:
+            raise WebToolError("empty_redirect")
+        redirect_target = _resolve_redirect(target.public_url, location)
+        return await _fetch(
+            client,
+            await _resolve_public_target_async(redirect_target),
+            max_bytes=max_bytes,
+            timeout=timeout,
+            hops=hops + 1,
+        )
+    if response.status_code >= 400:
+        raise WebToolError(f"http_{response.status_code}")
+    return response, body
+
+
+async def _send_capped(
+    client: httpx.AsyncClient, request: httpx.Request, max_bytes: int
+) -> tuple[httpx.Response, bytes]:
+    """Stream with independent wire and decompressed body byte caps."""
+    response = await client.send(request, stream=True)
+    chunks: list[bytes] = []
+    wire_total = 0
+    decoded_total = 0
+    encoding = response.headers.get("content-encoding", "").strip().lower()
+    if encoding in ("", "identity"):
+        decoder = None
+    elif encoding in ("gzip", "x-gzip"):
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decoder = zlib.decompressobj()
+    else:
+        await response.aclose()
+        raise WebToolError("unsupported_content_encoding")
+
+    def append_decoded(chunk: bytes) -> None:
+        nonlocal decoded_total
+        decoded_total += len(chunk)
+        if decoded_total > max_bytes:
+            raise WebToolError("response_too_large")
+        if chunk:
+            chunks.append(chunk)
+
+    async def iter_raw(chunk_size: int):
+        if response.is_stream_consumed:
+            yield response.content
+            return
+        async for chunk in response.aiter_raw(chunk_size=chunk_size):
+            yield chunk
+
+    try:
+        chunk_size = min(64 * 1024, max_bytes + 1)
+        async for raw_chunk in iter_raw(chunk_size):
+            wire_total += len(raw_chunk)
+            if wire_total > max_bytes:
                 raise WebToolError("response_too_large")
-            if chunk:
-                chunks.append(chunk)
+            if decoder is None:
+                append_decoded(raw_chunk)
+                continue
 
-        async def iter_raw(chunk_size: int):
-            if response.is_stream_consumed:
-                yield response.content
-                return
-            async for chunk in response.aiter_raw(chunk_size=chunk_size):
-                yield chunk
+            pending = raw_chunk
+            while pending:
+                decoded = decoder.decompress(
+                    pending,
+                    max_bytes - decoded_total + 1,
+                )
+                pending = decoder.unconsumed_tail
+                append_decoded(decoded)
+            if decoder.unused_data:
+                raise WebToolError("invalid_content_encoding")
 
-        try:
-            chunk_size = min(64 * 1024, self.config.DAILY_WEB_MAX_BYTES + 1)
-            async for raw_chunk in iter_raw(chunk_size):
-                wire_total += len(raw_chunk)
-                if wire_total > self.config.DAILY_WEB_MAX_BYTES:
-                    raise WebToolError("response_too_large")
-                if decoder is None:
-                    append_decoded(raw_chunk)
-                    continue
-
-                pending = raw_chunk
-                while pending:
-                    decoded = decoder.decompress(
-                        pending,
-                        self.config.DAILY_WEB_MAX_BYTES - decoded_total + 1,
-                    )
-                    pending = decoder.unconsumed_tail
-                    append_decoded(decoded)
-                if decoder.unused_data:
-                    raise WebToolError("invalid_content_encoding")
-
-            if decoder is not None:
-                append_decoded(decoder.flush(
-                    self.config.DAILY_WEB_MAX_BYTES - decoded_total + 1
-                ))
-                if not decoder.eof:
-                    raise WebToolError("invalid_content_encoding")
-        except zlib.error as exc:
-            raise WebToolError("invalid_content_encoding") from exc
-        finally:
-            await response.aclose()
-        return response, b"".join(chunks)
+        if decoder is not None:
+            append_decoded(decoder.flush(
+                max_bytes - decoded_total + 1
+            ))
+            if not decoder.eof:
+                raise WebToolError("invalid_content_encoding")
+    except zlib.error as exc:
+        raise WebToolError("invalid_content_encoding") from exc
+    finally:
+        await response.aclose()
+    return response, b"".join(chunks)
 
 
 class TurnWebTools:
@@ -385,6 +410,34 @@ async def _resolve_public_target_async(raw_url: str) -> _ValidatedTarget:
     return await asyncio.to_thread(_resolve_public_target, raw_url)
 
 
+async def fetch_json_public(
+    raw_url: str, *, max_bytes: int = 64 * 1024, timeout: float = 5.0
+) -> dict | None:
+    """Best-effort capped JSON GET against a validated public target.
+
+    Independent of the Tavily flags and per-turn budgets; used for metadata
+    lookups such as the together-session oEmbed title (milestone 1.2.0).
+    Same SSRF discipline as ``WebTools.open``: HTTPS only, DNS revalidated
+    per redirect hop, validated-IP connect with original-host TLS SNI.
+    Returns the decoded JSON object, or ``None`` on any failure.
+    """
+    try:
+        async with asyncio.timeout(timeout):
+            target = await _resolve_public_target_async(raw_url)
+            async with httpx.AsyncClient(follow_redirects=False) as client:
+                _response, body = await _fetch(
+                    client, target, max_bytes=max_bytes, timeout=timeout
+                )
+    except Exception:  # noqa: BLE001 - best-effort metadata fetch
+        log.debug("fetch_json_public failed", exc_info=True)
+        return None
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 __all__ = [
     "WebTools",
     "TurnWebTools",
@@ -393,4 +446,5 @@ __all__ = [
     "PrivateAddressError",
     "validate_public_url",
     "extract_text",
+    "fetch_json_public",
 ]

@@ -3,7 +3,7 @@
 Living implementation contract. It refines unspecified details of
 `BRIDGE_CORE_ENGINE_IMPLEMENTATION_PLAN.md`; it may not override locked
 decisions (plan section 2). Milestones implemented: **0.1.0** through
-**1.1.0** (outbound Discord gateway).
+**1.2.0** (together sessions).
 
 ## Deviations from the plan
 
@@ -52,6 +52,39 @@ decisions (plan section 2). Milestones implemented: **0.1.0** through
   `docs/DEPLOYMENT.md` / `docs/ENVIRONMENT.md` / `docs/OPERATIONS.md` /
   `docs/RELEASE_AUDIT.md`, and `tests/test_release.py` (release regression
   pins).
+  Milestone 1.2.0 adds `core/together.py` (together-session engine, clock
+  math, URL jail, oEmbed title fetch) and `core/routes/together.py`
+  (`GET /together`).
+- **Together sessions (1.2.0)** port the Akane couch-session design
+  (`AKANE_TOGETHER_SESSIONS.md`, workspace root) with these locked
+  deviations from that source document:
+  - No intimacy gate (intimacy is excluded forever per AGENTS.md) and no
+    loop-reset / schedule-phase gate (Bridge keeps civil calendar only;
+    there is no loop). Gates are exactly: needs shutdown → `akane_shutdown`;
+    effective availability `unavailable` → `companion_unavailable`; owner
+    soft block → `owner_soft_block`.
+  - No per-client capability declaration — capabilities are server-level.
+    The `connected` frame advertises `together` when `TOGETHER_ENABLED` is
+    on. Discord connections never see `together_sync` automatically (the
+    adapter is a separate process, absent from `ConnectionManager`).
+  - Ended sessions expire via an application-level `expires_ts` field
+    (`TOGETHER_ENDED_TTL_SECONDS` = 14 days) swept on poll/read — the repo
+    never uses Redis EXPIRE.
+  - Poll enforcement is a dedicated asyncio task
+    (`TOGETHER_POLL_INTERVAL_SECONDS` = 30) started in `Bridge.startup`
+    only when the flag is on, following the `LifeEngine.poll_loop`
+    template, instead of the source document's autonomy tick.
+  - The oEmbed title fetch reuses the `core/web_tools.py` SSRF discipline
+    via a new public `fetch_json_public` helper (capped GET, independent of
+    the Tavily flags). Best-effort: failure leaves an empty title and the
+    session still starts.
+  - `done.together` attaches only on the companion `run_companion_turn`
+    done dict while state is `playing` or `paused` — never on work,
+    catch-up, or external done frames.
+  - The diagnostics route is `GET /together` (owner-implicit), not the
+    source document's per-user path.
+  - The prompt block says "the owner" (the source document says "him").
+  - `kind="listen"` is reserved and rejected with `together_invalid`.
 - **Implementation-specific env fields** (allowed by plan 8.3, documented
   here): `LIFE_SKIP_ACTIVITIES` (comma-separated block activities whose
   entries never generate life events; default `sleep`) and
@@ -353,6 +386,21 @@ decisions (plan section 2). Milestones implemented: **0.1.0** through
   connection; status emotions never become final reply emotions. Status
   `message` values are bounded, display-safe engine/UI text ("Thinking"),
   never character voice.
+- **Together frames** (milestone 1.2.0): `{"type": "together", "action": …}`
+  frames dispatch to the together engine only when `TOGETHER_ENABLED` is on;
+  flag-off they fall through to the non-terminal `unknown_frame_type` error.
+  Together actions are never LLM turns (zero model calls, no history write,
+  no turn lock) and take the per-owner together lock. Every successful action
+  answers the origin with a `together_sync` snapshot and fans the same frame
+  out to the owner's other connections. Refusals are non-terminal error
+  frames with stable codes: `together_invalid` (bad action/URL, no active
+  session, `kind="listen"`) and `together_unavailable` (gate refusal; the
+  gate reason travels in `details.reason`). A gate that flipped while a
+  session was active ends the session: the origin receives
+  `together_unavailable`, the other devices receive the ended
+  `together_sync`. While a session is `playing` or `paused`, companion
+  `done` frames carry an additive `together` snapshot; old clients ignore
+  it.
 
 ### Heartbeats
 
@@ -995,6 +1043,82 @@ integration tests):
   persisted into any session history. Failures restore the group to
   `held` (expired entries drop).
 
+## Milestone 1.2.0 — together sessions
+
+### Redis keys (1.2.0 scope)
+
+`core:together:{owner}` — single JSON document holding the one active (or
+last ended) shared watch-session. Created only when `TOGETHER_ENABLED` is on
+and a session starts; cleared by `POST /admin/wipe/{owner}`. Record fields:
+`id` (`tog_<16 hex>`), `kind` (`watch`; `listen` reserved), `provider`
+(`youtube` or `direct`), `url` (canonical), `video_id` (11-char YouTube id
+or empty), `title` (oEmbed, ≤180 chars, possibly empty), `state`
+(`playing` | `paused` | `ended`), `position_ms`, `updated_ts`,
+`started_ts`, `duration_ms` (always null in 1.2.0), plus `ended_reason` and
+`expires_ts` on ended records.
+
+### Session record and the shared clock
+
+Position is derived, not stored per tick: while `playing`,
+`position_now_ms = position_ms + (now - updated_ts) * 1000`; on pause, seek,
+and end the stored position is authoritative again. Clamped to
+`duration_ms` when known, never negative, never scaled — real wall time
+only. A new `start` replaces any previous session. Ended records carry
+`expires_ts` (14 days) and are swept on read/poll; Redis EXPIRE is never
+used. Session mutations serialize on the per-owner together lock
+(`ConnectionManager.together_lock`), separate from the turn lock.
+
+### URL jail and oEmbed title
+
+`parse_together_url` is deterministic (no LLM): HTTPS only, no credentials,
+port 443 only, and every resolved address must be a global unicast address
+via the `core/web_tools.py` resolver. YouTube shapes (`watch?v=`,
+`youtu.be`, `/shorts/`, `/embed/` on `youtube.com`, `www.youtube.com`,
+`m.youtube.com`, `youtu.be`) canonicalize to
+`https://www.youtube.com/watch?v=<id>` after validating the 11-char id
+(`[A-Za-z0-9_-]{11}`). Other hosts require `direct` in
+`TOGETHER_PROVIDERS` and pass through unvalidated beyond the host jail. The
+YouTube title comes from the public oEmbed endpoint through
+`fetch_json_public` (capped GET, same per-hop revalidation; no API key, no
+Tavily flags). Failure leaves an empty title and the session still starts.
+The server never downloads media.
+
+### Hard gates and poll enforcement
+
+Gate reasons, in precedence order: `akane_shutdown` (needs shutdown via
+`NeedsEngine.peek`), `companion_unavailable` (`_effective_availability`
+returns `unavailable`), `owner_soft_block` (flag-gated soft block probe).
+Probes fail open (advisory, like the availability gate). Enforcement runs
+on every `together` action and from `enforce_hard_gates` on a 30s poll task
+started in `Bridge.startup` only when the flag is on, so a session cannot
+outlive a gate that flipped while nobody sent a frame. The reason is
+recorded in the ended snapshot (`ended_reason`).
+
+### Prompt block
+
+While a session is `playing` or `paused`, companion turns inject this block
+via `build_companion_prompt`'s `extra_block` (position coarse, never raw
+ms):
+
+```
+[TOGETHER — NOW]
+You are on the couch with the owner (watch). <Title> is playing, about 12 minutes in.
+This is current. History times and places stay PAST.
+Speak as yourself, next to the owner. Never say player, iframe, sync, API, or YouTube API.
+```
+
+Without a title the second line reads `A video is playing, about 12 minutes
+in.`; while paused, `is paused`. The closing law is deliberate: the
+character experiences the couch, not the client machinery.
+
+### Diagnostics
+
+`GET /together` returns the last snapshot with the derived position
+(`{"together": null}` when no record exists); read-only, never rebuilds
+playback; 403 `feature_disabled` when the flag is off. `/status` gains a
+`together` sub-object with `enabled` and `providers`, and
+`feature_summary()` gains a `together` entry.
+
 ## Testing contract
 
 - `tests/fakes.py::FakeRedis` implements the exact async subset
@@ -1018,7 +1142,7 @@ integration tests):
   requests and replay scripted responses.
 - HTTP+WS tests use FastAPI's `TestClient`; no network, no live Redis.
 
-## Redis keys in 0.1.0–1.1.0
+## Redis keys in 0.1.0–1.2.0
 
 `core:history:{owner}:companion` (list of JSON rows: `id`, `role`, `text`,
 `emotion`, `ts`, `delivery_state`) is the only key a flags-off deployment
@@ -1039,12 +1163,12 @@ ON): `core:sessions:{owner}`, `core:projects:{owner}`,
 `core:mcp_response:{owner}:{request_id}` /
 `core:device_response:{owner}:{request_id}` (deleted after consumption),
 and `core:device:audit:{owner}` (metadata only; `DEVICE_ENABLED`).
-With 0.6.0: `core:midterm:{owner}:companion` (bounded chapter ring; appears once compaction first stores a chapter), `core:daily:reminders:{owner}` (DAILY_TOOLS_ENABLED reminder writes), and `core:daily:idempotency:{owner}` (executed mutation keys). `core:longterm:{owner}` rows beyond character life events appear when extraction or admin CRUD writes durable facts. With 0.7.0: `core:initiative:{owner}` (HEARTBEAT_ENABLED + INITIATIVE_ENABLED heartbeat counting) and `core:external_profile:{owner}:{platform}:{external_id}` (EXTERNAL_USER_PROFILE_STORE_ENABLED admin CRUD; no keys when the store is disabled). With 1.1.0 outbound adapters: `core:history:{owner}:{platform}:{thread_kind}:{thread_id}` for non-owner DM/channel threads (`thread_kind` is `dm` or `channel`; covered by the existing `core:history:{owner}:*` wipe glob). Owner DMs do not create a new family — they write `core:history:{owner}:companion`. Flags-off or adapter-off deployments still create no extra keys. **Audio is never stored server-side** —
+With 0.6.0: `core:midterm:{owner}:companion` (bounded chapter ring; appears once compaction first stores a chapter), `core:daily:reminders:{owner}` (DAILY_TOOLS_ENABLED reminder writes), and `core:daily:idempotency:{owner}` (executed mutation keys). `core:longterm:{owner}` rows beyond character life events appear when extraction or admin CRUD writes durable facts. With 0.7.0: `core:initiative:{owner}` (HEARTBEAT_ENABLED + INITIATIVE_ENABLED heartbeat counting) and `core:external_profile:{owner}:{platform}:{external_id}` (EXTERNAL_USER_PROFILE_STORE_ENABLED admin CRUD; no keys when the store is disabled). With 1.1.0 outbound adapters: `core:history:{owner}:{platform}:{thread_kind}:{thread_id}` for non-owner DM/channel threads (`thread_kind` is `dm` or `channel`; covered by the existing `core:history:{owner}:*` wipe glob). Owner DMs do not create a new family — they write `core:history:{owner}:companion`. With 1.2.0 together sessions (`TOGETHER_ENABLED`): `core:together:{owner}` (single session record; ended records self-sweep after 14 days). Flags-off or adapter-off deployments still create no extra keys. **Audio is never stored server-side** —
 audio bytes exist only in flight, and the STT/TTS paths write no keys. All
 other keys in plan section 28 belong to later milestones.
 
 ## Version source
 
-`core/constants.py::VERSION = "1.1.0"` is the single source; the entrypoint
+`core/constants.py::VERSION = "1.2.0"` is the single source; the entrypoint
 docstring, README, `connected` frame, and `/status` derive from it.
 `tests/test_release.py` pins `pyproject.toml` to the same value.
